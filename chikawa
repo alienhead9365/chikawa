@@ -1,0 +1,514 @@
+
+import React, { useEffect, useRef, useState } from "react";
+import { motion } from "framer-motion";
+import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Badge } from "@/components/ui/badge";
+import { Play, Pause, RefreshCcw, Gamepad2, Trophy, Info, Volume2, VolumeX } from "lucide-react";
+
+// --- Utility Types ---
+type Obstacle = { x: number; y: number; w: number; h: number; speed: number };
+
+type DifficultyKey = "easy" | "normal" | "hard";
+
+const DIFFICULTY: Record<DifficultyKey, { spawnMs: number; fall: number; player: number }> = {
+  easy: { spawnMs: 900, fall: 180, player: 260 },
+  normal: { spawnMs: 650, fall: 240, player: 300 },
+  hard: { spawnMs: 480, fall: 300, player: 340 },
+};
+
+export default function SquareDodger() {
+  // --- Canvas ---
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  // --- Game State ---
+  const [running, setRunning] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [score, setScore] = useState(0);
+  const [best, setBest] = useState<number>(() => {
+    const b = localStorage.getItem("square-dodger-best");
+    return b ? Number(b) : 0;
+  });
+  const [difficulty, setDifficulty] = useState<DifficultyKey>("normal");
+  const [showHelp, setShowHelp] = useState(true);
+  const [soundOn, setSoundOn] = useState(false);
+
+  // --- Inputs ---
+  const keysRef = useRef({ left: false, right: false, up: false, down: false });
+
+  // --- World ---
+  const worldRef = useRef({
+    w: 360,
+    h: 540,
+    player: { x: 160, y: 480, size: 28 },
+    obstacles: [] as Obstacle[],
+    lastSpawn: 0,
+    spawnMs: DIFFICULTY["normal"].spawnMs,
+    fallBase: DIFFICULTY["normal"].fall,
+    playerSpeed: DIFFICULTY["normal"].player,
+    elapsed: 0,
+  });
+
+  // --- Simple beep (optional) ---
+  const beep = (freq = 440, ms = 80) => {
+    if (!soundOn) return;
+    const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = "square";
+    o.frequency.value = freq;
+    o.connect(g);
+    g.connect(ctx.destination);
+    g.gain.setValueAtTime(0.08, ctx.currentTime);
+    o.start();
+    setTimeout(() => {
+      g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.02);
+      o.stop();
+      ctx.close();
+    }, ms);
+  };
+
+  // --- Helpers ---
+  const clamp = (v: number, min: number, max: number) => Math.min(Math.max(v, min), max);
+  const aabb = (ax: number, ay: number, aw: number, ah: number, bx: number, by: number, bw: number, bh: number) =>
+    ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+
+  // --- Resize canvas to container while keeping render scale crisp ---
+  useEffect(() => {
+    const cnv = canvasRef.current;
+    if (!cnv) return;
+
+    const handle = () => {
+      const parent = cnv.parentElement;
+      if (!parent) return;
+      const ratio = worldRef.current.h / worldRef.current.w; // 540/360
+      const targetW = Math.min(540, parent.clientWidth - 24);
+      cnv.style.width = `${targetW}px`;
+      cnv.style.height = `${Math.round(targetW * ratio)}px`;
+      // Keep internal resolution fixed for crispness
+      cnv.width = worldRef.current.w;
+      cnv.height = worldRef.current.h;
+    };
+
+    handle();
+    window.addEventListener("resize", handle);
+    return () => window.removeEventListener("resize", handle);
+  }, []);
+
+  // --- Keyboard input ---
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      if (["ArrowLeft", "a", "A"].includes(e.key)) keysRef.current.left = true;
+      if (["ArrowRight", "d", "D"].includes(e.key)) keysRef.current.right = true;
+      if (["ArrowUp", "w", "W"].includes(e.key)) keysRef.current.up = true;
+      if (["ArrowDown", "s", "S"].includes(e.key)) keysRef.current.down = true;
+      if (e.key === " ") {
+        // Space toggles pause
+        e.preventDefault();
+        if (running) togglePause();
+      }
+    };
+    const up = (e: KeyboardEvent) => {
+      if (["ArrowLeft", "a", "A"].includes(e.key)) keysRef.current.left = false;
+      if (["ArrowRight", "d", "D"].includes(e.key)) keysRef.current.right = false;
+      if (["ArrowUp", "w", "W"].includes(e.key)) keysRef.current.up = false;
+      if (["ArrowDown", "s", "S"].includes(e.key)) keysRef.current.down = false;
+    };
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+    };
+  }, [running]);
+
+  // --- Game Loop ---
+  const lastTimeRef = useRef<number>(0);
+
+  const loop = (t: number) => {
+    const cnv = canvasRef.current;
+    if (!cnv) return;
+    const ctx = cnv.getContext("2d");
+    if (!ctx) return;
+
+    const world = worldRef.current;
+
+    const dt = Math.min(0.033, (t - lastTimeRef.current) / 1000 || 0);
+    lastTimeRef.current = t;
+    if (!paused) update(world, dt);
+    draw(ctx, world);
+
+    if (running) rafRef.current = requestAnimationFrame(loop);
+  };
+
+  const update = (world: typeof worldRef.current, dt: number) => {
+    world.elapsed += dt;
+
+    // Difficulty ramp-up over time
+    const ramp = 1 + Math.min(1.2, world.elapsed / 60); // up to +120% over a minute
+
+    // Player movement
+    const p = world.player;
+    let vx = 0;
+    if (keysRef.current.left) vx -= 1;
+    if (keysRef.current.right) vx += 1;
+    p.x += vx * world.playerSpeed * dt;
+    p.x = clamp(p.x, 0, world.w - p.size);
+
+    // Spawn obstacles
+    world.lastSpawn += dt * 1000;
+    const spawnEvery = world.spawnMs / ramp;
+    if (world.lastSpawn >= spawnEvery) {
+      world.lastSpawn = 0;
+      // Create 1-2 obstacles with random widths
+      const count = Math.random() < 0.25 ? 2 : 1;
+      for (let i = 0; i < count; i++) {
+        const w = 24 + Math.random() * 80;
+        const h = 16 + Math.random() * 26;
+        const x = Math.random() * (world.w - w);
+        const speed = world.fallBase * ramp * (0.9 + Math.random() * 0.3);
+        world.obstacles.push({ x, y: -h, w, h, speed });
+      }
+    }
+
+    // Move obstacles & collision
+    let collided = false;
+    for (const o of world.obstacles) {
+      o.y += o.speed * dt;
+      if (aabb(p.x, p.y, p.size, p.size, o.x, o.y, o.w, o.h)) {
+        collided = true;
+      }
+    }
+    world.obstacles = world.obstacles.filter((o) => o.y < world.h + 60);
+
+    if (collided) {
+      endGame();
+      beep(220, 140);
+      return;
+    }
+
+    // Score increases with time & small bonus for risk (near-miss)
+    const near = world.obstacles.some((o) => Math.abs(o.y - p.y) < 26 && Math.abs(o.x - p.x) < 36);
+    const gain = dt * (near ? 22 : 14) * ramp;
+    setScore((s) => Math.floor(s + gain));
+  };
+
+  const draw = (ctx: CanvasRenderingContext2D, world: typeof worldRef.current) => {
+    const { w, h, player, obstacles, elapsed } = world;
+
+    // Background gradient
+    const g = ctx.createLinearGradient(0, 0, 0, h);
+    g.addColorStop(0, "#0f172a"); // slate-900
+    g.addColorStop(1, "#111827"); // gray-900
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle grid
+    ctx.strokeStyle = "rgba(255,255,255,0.05)";
+    ctx.lineWidth = 1;
+    for (let y = 0; y < h; y += 30) {
+      ctx.beginPath();
+      ctx.moveTo(0, y + ((elapsed * 40) % 30));
+      ctx.lineTo(w, y + ((elapsed * 40) % 30));
+      ctx.stroke();
+    }
+
+    // Player
+    ctx.fillStyle = "#22d3ee"; // cyan-400
+    roundRect(ctx, player.x, player.y, player.size, player.size, 6);
+    ctx.fill();
+
+    // Obstacles
+    ctx.fillStyle = "#f43f5e"; // rose-500
+    obstacles.forEach((o) => {
+      roundRect(ctx, o.x, o.y, o.w, o.h, 4);
+      ctx.fill();
+    });
+
+    // HUD
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    ctx.font = "600 16px ui-sans-serif, system-ui, -apple-system";
+    ctx.fillText(`Score: ${score}`, 12, 22);
+  };
+
+  const roundRect = (
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    r: number
+  ) => {
+    const radius = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.arcTo(x + w, y, x + w, y + h, radius);
+    ctx.arcTo(x + w, y + h, x, y + h, radius);
+    ctx.arcTo(x, y + h, x, y, radius);
+    ctx.arcTo(x, y, x + w, y, radius);
+    ctx.closePath();
+  };
+
+  // --- Control handlers ---
+  const startGame = () => {
+    // Reset world
+    const w = worldRef.current;
+    w.player.x = (w.w - w.player.size) / 2;
+    w.player.y = 480;
+    w.obstacles = [];
+    w.lastSpawn = 0;
+    w.elapsed = 0;
+    setScore(0);
+
+    setPaused(false);
+    setRunning(true);
+    lastTimeRef.current = performance.now();
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(loop);
+    setShowHelp(false);
+  };
+
+  const endGame = () => {
+    setRunning(false);
+    setPaused(false);
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    setBest((b) => {
+      const next = Math.max(b, score);
+      localStorage.setItem("square-dodger-best", String(next));
+      return next;
+    });
+  };
+
+  const resetGame = () => {
+    endGame();
+    setScore(0);
+    const w = worldRef.current;
+    w.obstacles = [];
+    w.elapsed = 0;
+    w.lastSpawn = 0;
+    draw(canvasRef.current!.getContext("2d")!, worldRef.current);
+  };
+
+  const togglePause = () => {
+    if (!running) return;
+    setPaused((p) => {
+      const np = !p;
+      if (!np) {
+        // unpausing
+        lastTimeRef.current = performance.now();
+        rafRef.current = requestAnimationFrame(loop);
+      } else if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+      }
+      return np;
+    });
+  };
+
+  const applyDifficulty = (d: DifficultyKey) => {
+    const cfg = DIFFICULTY[d];
+    const w = worldRef.current;
+    w.spawnMs = cfg.spawnMs;
+    w.fallBase = cfg.fall;
+    w.playerSpeed = cfg.player;
+  };
+
+  useEffect(() => {
+    applyDifficulty(difficulty);
+    // Re-draw static scene when not running
+    const cnv = canvasRef.current;
+    if (cnv && !running) {
+      const ctx = cnv.getContext("2d");
+      if (ctx) draw(ctx, worldRef.current);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [difficulty]);
+
+  // Initial paint
+  useEffect(() => {
+    const cnv = canvasRef.current;
+    if (!cnv) return;
+    const ctx = cnv.getContext("2d");
+    if (!ctx) return;
+    draw(ctx, worldRef.current);
+  }, []);
+
+  // --- Touch controls helpers ---
+  const pressLeft = (on: boolean) => (keysRef.current.left = on);
+  const pressRight = (on: boolean) => (keysRef.current.right = on);
+
+  return (
+    <div className="min-h-[100dvh] w-full bg-gradient-to-b from-slate-950 to-gray-900 text-white flex items-center justify-center p-4">
+      <Card className="w-full max-w-[820px] bg-slate-900/60 backdrop-blur-md border-slate-800 shadow-2xl">
+        <CardHeader className="flex flex-row items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Gamepad2 className="h-6 w-6 text-cyan-400" />
+            <CardTitle className="text-xl md:text-2xl font-bold">Square Dodger</CardTitle>
+          </div>
+          <div className="flex items-center gap-2">
+            <Badge className="bg-amber-500/20 text-amber-300 border border-amber-500/30 flex items-center gap-1">
+              <Trophy className="h-4 w-4" /> Best: {best}
+            </Badge>
+            <Badge className="bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">Score: {score}</Badge>
+          </div>
+        </CardHeader>
+        <CardContent>
+          <div className="grid md:grid-cols-[1fr_260px] gap-4">
+            {/* Game Area */}
+            <div className="flex flex-col items-center">
+              <div className="relative rounded-2xl overflow-hidden border border-slate-800 shadow-xl">
+                <canvas ref={canvasRef} className="block" />
+
+                {/* Overlay: Help / Paused / Game Over */}
+                {!running && (
+                  <motion.div
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    className="absolute inset-0 bg-black/40 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center"
+                  >
+                    <motion.div initial={{ y: 10, opacity: 0 }} animate={{ y: 0, opacity: 1 }} className="space-y-3">
+                      <div className="text-2xl font-semibold">{score > 0 ? "Game Over" : "Ready?"}</div>
+                      <div className="text-sm text-slate-300 max-w-sm mx-auto leading-relaxed">
+                        {showHelp ? (
+                          <span className="inline-flex items-start gap-2 text-left">
+                            <Info className="h-5 w-5 text-cyan-300 shrink-0 mt-0.5" />
+                            <span>
+                              Use <b>← →</b> or <b>A / D</b> to move. Avoid the red blocks and survive as long as you can. Press <b>Space</b> to pause.
+                            </span>
+                          </span>
+                        ) : (
+                          <span>Press Start to try again!</span>
+                        )}
+                      </div>
+                      <div className="flex items-center justify-center gap-2 pt-2">
+                        <Button size="lg" onClick={startGame} className="gap-2">
+                          <Play className="h-5 w-5" /> Start
+                        </Button>
+                        <Button variant="outline" onClick={resetGame} className="gap-2 border-slate-700">
+                          <RefreshCcw className="h-5 w-5" /> Reset
+                        </Button>
+                      </div>
+                    </motion.div>
+                  </motion.div>
+                )}
+                {running && paused && (
+                  <motion.div
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    className="absolute inset-0 bg-black/40 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center"
+                  >
+                    <div className="text-xl font-semibold mb-2">Paused</div>
+                    <Button onClick={togglePause} className="gap-2">
+                      <Play className="h-5 w-5" /> Resume
+                    </Button>
+                  </motion.div>
+                )}
+              </div>
+
+              {/* Mobile Controls */}
+              <div className="mt-3 grid grid-cols-2 gap-3 w-full max-w-sm">
+                <Button
+                  variant="outline"
+                  className="h-12 text-lg border-slate-700"
+                  onMouseDown={() => pressLeft(true)}
+                  onMouseUp={() => pressLeft(false)}
+                  onMouseLeave={() => pressLeft(false)}
+                  onTouchStart={(e) => {
+                    e.preventDefault();
+                    pressLeft(true);
+                  }}
+                  onTouchEnd={() => pressLeft(false)}
+                >
+                  ◀ Left
+                </Button>
+                <Button
+                  variant="outline"
+                  className="h-12 text-lg border-slate-700"
+                  onMouseDown={() => pressRight(true)}
+                  onMouseUp={() => pressRight(false)}
+                  onMouseLeave={() => pressRight(false)}
+                  onTouchStart={(e) => {
+                    e.preventDefault();
+                    pressRight(true);
+                  }}
+                  onTouchEnd={() => pressRight(false)}
+                >
+                  Right ▶
+                </Button>
+              </div>
+            </div>
+
+            {/* Sidebar Controls */}
+            <div className="flex flex-col gap-3">
+              <div className="grid grid-cols-2 gap-2">
+                <Button onClick={running && !paused ? togglePause : startGame} className="gap-2">
+                  {running && !paused ? (
+                    <>
+                      <Pause className="h-5 w-5" /> Pause
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-5 w-5" /> {score > 0 && !running ? "Restart" : "Start"}
+                    </>
+                  )}
+                </Button>
+                <Button variant="outline" onClick={resetGame} className="gap-2 border-slate-700">
+                  <RefreshCcw className="h-5 w-5" /> Reset
+                </Button>
+              </div>
+
+              <div className="p-3 rounded-xl border border-slate-800 bg-slate-900/50">
+                <div className="text-sm mb-2 text-slate-300">Difficulty</div>
+                <Select
+                  value={difficulty}
+                  onValueChange={(v: DifficultyKey) => setDifficulty(v)}
+                >
+                  <SelectTrigger className="bg-slate-800 border-slate-700">
+                    <SelectValue placeholder="Select difficulty" />
+                  </SelectTrigger>
+                  <SelectContent className="bg-slate-900 border-slate-700">
+                    <SelectItem value="easy">Easy</SelectItem>
+                    <SelectItem value="normal">Normal</SelectItem>
+                    <SelectItem value="hard">Hard</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="p-3 rounded-xl border border-slate-800 bg-slate-900/50 flex items-center justify-between">
+                <div className="text-sm text-slate-300">Sound</div>
+                <Button variant="ghost" onClick={() => setSoundOn((s) => !s)} className="gap-2">
+                  {soundOn ? <Volume2 className="h-5 w-5" /> : <VolumeX className="h-5 w-5" />}
+                  {soundOn ? "On" : "Off"}
+                </Button>
+              </div>
+
+              <div className="p-3 rounded-xl border border-slate-800 bg-slate-900/50 text-sm leading-relaxed text-slate-300">
+                <div className="font-semibold mb-1">How to Play</div>
+                <ul className="list-disc pl-5 space-y-1">
+                  <li>Move with <b>Arrow Keys</b> or <b>A / D</b>.</li>
+                  <li>Avoid the <span className="text-rose-400">red blocks</span> that fall from the top.</li>
+                  <li>Press <b>Space</b> to pause.</li>
+                  <li>Survive longer to increase your score. Near-misses grant small bonus points!</li>
+                </ul>
+              </div>
+
+              <div className="text-xs text-slate-500 text-center">© {new Date().getFullYear()} Square Dodger – Built with React, Tailwind, shadcn/ui & Framer Motion.</div>
+            </div>
+          </div>
+        </CardContent>
+        <CardFooter className="flex items-center justify-between">
+          <div className="text-sm text-slate-400">
+            Tip: Try <span className="font-semibold">Hard</span> for faster blocks and higher intensity.
+          </div>
+        </CardFooter>
+      </Card>
+    </div>
+  );
+}
